@@ -1,6 +1,8 @@
 # 动态分析与启动注入
 
-动态分析需要 arm64 设备和 root，不需要 ADB 或 frida-server。App 内置 Frida 17.26.2 和 Java bridge，首次使用会把运行时安装到 `/data/adb/dexmcp`。
+动态分析需要 root 和 arm64-v8a 或 x86_64 宿主，不需要 ADB 或 frida-server。App 内置两份 Frida 17.26.2（arm64 / x86_64，xz 压缩），首次使用按宿主 ABI 解压对应的一份到 `/data/adb/dexmcp`。
+
+WSA 这类 x86_64 宿主上，APK 本身可能通过 arm64 转译运行，但注入器必须选 x86_64；目标应用是转译的 arm64 代码时用 `realm=emulated`，原生 x86_64 代码用 `realm=native`。`android_frida_run` 默认 `realm=auto`，按目标应用的原生库 ABI 和宿主 ABI 自动判断，返回值里会带实际使用的 realm。
 
 ## 手动会话
 

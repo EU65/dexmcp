@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.4.14
+
+- 注入器按宿主机 ABI 选择：APK 同时带 arm64-v8a 和 x86_64 两份 frida-inject（xz 压缩），安装运行时按 `Build.SUPPORTED_ABIS` 解压对应的一份；WSA 这类 x86_64 宿主不再误用 arm64 二进制。
+- `android_frida_run` 新增 `realm = auto|native|emulated`，auto 按目标应用的原生库 ABI 与宿主 ABI 判断；WSA 上转译运行的 arm64 应用自动用 `emulated`。
+- `android_frida_status` / `prepare` 返回 `device_abi`、`injector_abi`，会话记录 `realm`，启动脚本日志也会打印。
+- 运行时 flavor 提到 `florida-3-<abi>`，换架构或换注入器后会自动重装。
+
 ## 0.4.13
 
 - 启动注入支持按包选择范围：默认只注入主进程，设为 `all` 后该包的每个进程（如 `com.google.android.gms.unstable`）都在启动时加载同一个脚本。MCP 用 `android_frida_agent_scope`，App 里是脚本页的「注入所有进程」开关。

@@ -27,6 +27,6 @@
 | 手写 MCP 请求或排查客户端协议兼容问题 | [MCP 协议与示例](docs/mcp.md) |
 | 从源码构建、签名或配置 CI | [构建与签名](docs/build.md) |
 
-通过文件选择器导入 APK / JAR / DEX 不需要 root。读取受保护路径或使用 Frida 时才需要相应权限；Frida 仅支持 arm64。
+通过文件选择器导入 APK / JAR / DEX 不需要 root。读取受保护路径或使用 Frida 时才需要相应权限；Frida 需要 arm64-v8a 或 x86_64 宿主，APK 已内置两份注入器。
 
 [更新记录](CHANGELOG.md)

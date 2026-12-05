@@ -27,11 +27,19 @@ class FridaManager private constructor(private val context: Context) {
          * anti-detection). The flavor marker makes an existing stock 17.26.2 install
          * look outdated, so it gets replaced on first use after an app update.
          */
-        const val RUNTIME_FLAVOR = "florida-2"
+        const val RUNTIME_FLAVOR = "florida-3"
         const val BASE_DIR = "/data/adb/dexmcp"
         const val AGENTS_DIR = "$BASE_DIR/agents"
         const val BINARY = "$BASE_DIR/frida-inject"
         const val SESSIONS_DIR = "$BASE_DIR/sessions"
+
+        /** Both injectors are xz-compressed in the APK and unpacked for the host ABI. */
+        const val ASSET_ARM64 = "frida/frida-inject-arm64.xz"
+        const val ASSET_X86_64 = "frida/frida-inject-x86_64.xz"
+
+        /** Host ABIs the bundled injectors cover; the first match wins. */
+        private val SUPPORTED_HOST_ABIS = listOf("arm64-v8a", "x86_64")
+        private val SUPPORTED_REALMS = setOf("native", "emulated")
 
         /**
          * frida-inject's SELinux policy load is redirected here by tools/patch-frida.py.
@@ -77,7 +85,6 @@ class FridaManager private constructor(private val context: Context) {
             allow system_server apex_art_data_file file execute
         """.trimIndent() + "\n"
 
-        private const val ASSET = "frida/frida-inject"
         private const val BRIDGE_ASSET = "frida/bridge.js"
         private val ANSI = Regex("\u001b\\[[0-9;]*[A-Za-z]")
 
@@ -183,6 +190,9 @@ class FridaManager private constructor(private val context: Context) {
     @Volatile
     private var selinuxPrepared: JSONObject? = null
 
+    @Volatile
+    private var cachedHostAbi: String? = null
+
     /** Packages whose process was (re)started by an MCP tool a moment ago. */
     private val manualStarts = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
@@ -191,12 +201,91 @@ class FridaManager private constructor(private val context: Context) {
         return System.currentTimeMillis() - at < windowMs
     }
 
+    /**
+     * Host ABI for the injector. WSA exposes x86_64 first even when the Dex MCP APK itself runs
+     * through the arm64 native bridge, and the injector must match the host, not the APK, so the
+     * kernel's machine type wins over Build.SUPPORTED_ABIS when root is available.
+     */
+    fun hostAbi(): String? {
+        cachedHostAbi?.let { return it }
+        val machine = runCatching { RootRunner.run("uname -m 2>/dev/null", 5_000).text.trim() }
+            .getOrNull()
+        val detected = when {
+            machine == "x86_64" || machine == "x86" -> "x86_64"
+            machine == "aarch64" || machine == "arm64" -> "arm64-v8a"
+            else -> null
+        }
+        if (detected != null) {
+            cachedHostAbi = detected
+            return detected
+        }
+        return Build.SUPPORTED_ABIS.firstOrNull { it in SUPPORTED_HOST_ABIS }
+    }
+
+    private fun expectedFlavor(): String =
+        "$RUNTIME_FLAVOR-" + if (hostAbi() == "x86_64") "x86_64" else "arm64"
+
+    private fun injectorAsset(): String = if (hostAbi() == "x86_64") ASSET_X86_64 else ASSET_ARM64
+
+    private fun ensureSupportedHost() {
+        check(hostAbi() != null) {
+            "Unsupported device ABIs: ${Build.SUPPORTED_ABIS.joinToString()}; " +
+                "the bundled frida-inject supports arm64-v8a and x86_64"
+        }
+    }
+
+    /**
+     * Frida's "realm": native for a target whose ABI matches the host, emulated for the arm64
+     * code running under WSA's x86_64 translation layer (or the reverse).
+     */
+    private fun resolveRealm(pkg: String, requested: String): String {
+        if (requested in SUPPORTED_REALMS) return requested
+        val host = hostAbi() ?: return "native"
+        val targetAbi = targetAbiOf(pkg) ?: return "native"
+        val hostFamily = if (host.startsWith("x86")) "x86" else "arm"
+        val targetFamily = if (targetAbi.startsWith("x86")) "x86" else "arm"
+        return if (hostFamily == targetFamily) "native" else "emulated"
+    }
+
+    /** Primary ABI of a package without relying on the hidden ApplicationInfo.primaryCpuAbi. */
+    private fun targetAbiOf(pkg: String): String? {
+        @Suppress("DEPRECATION")
+        val info = runCatching { appContext.packageManager.getApplicationInfo(pkg, 0) }.getOrNull()
+            ?: return null
+        info.nativeLibraryDir?.let { dir ->
+            when {
+                dir.endsWith("/arm64") -> return "arm64-v8a"
+                dir.endsWith("/arm") -> return "armeabi-v7a"
+                dir.endsWith("/x86_64") -> return "x86_64"
+                dir.endsWith("/x86") -> return "x86"
+            }
+        }
+        return runCatching {
+            java.util.zip.ZipFile(info.sourceDir).use { zip ->
+                val abis = zip.entries().asSequence()
+                    .mapNotNull { entry ->
+                        val parts = entry.name.split('/')
+                        if (parts.size > 2 && parts[0] == "lib") parts[1] else null
+                    }
+                    .toSet()
+                when {
+                    "arm64-v8a" in abis -> "arm64-v8a"
+                    "x86_64" in abis -> "x86_64"
+                    "armeabi-v7a" in abis -> "armeabi-v7a"
+                    "x86" in abis -> "x86"
+                    else -> null
+                }
+            }
+        }.getOrNull()
+    }
+
     class FridaSession(
         val id: String,
         var packageName: String,
         var pid: Int,
         var mode: String,
         val runtime: String,
+        val realm: String,
         val processName: String,
         val scriptName: String,
         val dir: String,
@@ -211,11 +300,13 @@ class FridaManager private constructor(private val context: Context) {
 
     fun status(): JSONObject {
         val root = RootRunner.isAvailable()
-        val installed = if (root) installedVersion()?.takeIf { installedFlavor() == RUNTIME_FLAVOR } else null
+        val installed = if (root) installedVersion()?.takeIf { installedFlavor() == expectedFlavor() } else null
         val items = sessionItems()
         return jsonObject(
             "root" to root,
-            "arm64" to Build.SUPPORTED_ABIS.contains("arm64-v8a"),
+            "supported" to (hostAbi() != null),
+            "device_abi" to hostAbi(),
+            "injector_asset" to injectorAsset(),
             "bundled_version" to VERSION,
             "installed_version" to installed,
             "binary" to BINARY,
@@ -336,7 +427,7 @@ class FridaManager private constructor(private val context: Context) {
 
     fun prepare(args: JSONObject): JSONObject {
         requireRoot()
-        ensureArm64()
+        ensureSupportedHost()
         val force = args.optBoolean("force", false)
         ensureInstalled(force)
         if (args.has("selinux_mode")) {
@@ -348,6 +439,8 @@ class FridaManager private constructor(private val context: Context) {
             "installed" to true,
             "version" to VERSION,
             "binary" to BINARY,
+            "device_abi" to hostAbi(),
+            "injector_abi" to hostAbi(),
             "sessions_dir" to SESSIONS_DIR,
             "selinux" to selinux,
             "hint" to "Call android_frida_run with a package and a JavaScript source to start a session."
@@ -365,6 +458,9 @@ class FridaManager private constructor(private val context: Context) {
         require(mode == "attach" || mode == "spawn") { "mode must be attach or spawn" }
         val runtime = args.optString("runtime", "qjs")
         require(runtime == "qjs" || runtime == "v8") { "runtime must be qjs or v8" }
+        val realmArg = args.optString("realm", "auto")
+        require(realmArg == "auto" || realmArg in SUPPORTED_REALMS) { "realm must be auto, native or emulated" }
+        val realm = resolveRealm(pkg, realmArg)
         val processName = args.optString("process").trim()
         require(processName.isEmpty() || processName.matches(Regex("[A-Za-z_][A-Za-z0-9_.:]*"))) {
             "process must be a process name, not a PID"
@@ -374,7 +470,7 @@ class FridaManager private constructor(private val context: Context) {
         val restart = if (args.has("restart")) args.optBoolean("restart") else !isSystemPackage(pkg)
         val waitMs = args.optLong("wait_ms", 2_500).coerceIn(300, 30_000)
 
-        ensureArm64()
+        ensureSupportedHost()
         ensureInstalled(false)
         prepareSelinux()
         installedApp(pkg)
@@ -392,6 +488,7 @@ class FridaManager private constructor(private val context: Context) {
             pid = 0,
             mode = mode,
             runtime = runtime,
+            realm = realm,
             processName = processName,
             scriptName = scriptName,
             dir = dir,
@@ -530,7 +627,7 @@ class FridaManager private constructor(private val context: Context) {
         val pkg = args.optString("package").trim()
         require(pkg.matches(Regex("[A-Za-z][A-Za-z0-9_.]*"))) { "Invalid package name" }
         require(pkg != appContext.packageName) { "Cannot restart Dex MCP itself" }
-        ensureArm64()
+        ensureSupportedHost()
         installedApp(pkg)
         val waitMs = args.optLong("wait_ms", 8_000).coerceIn(500, 30_000)
         manualStarts[pkg] = System.currentTimeMillis()
@@ -683,7 +780,7 @@ class FridaManager private constructor(private val context: Context) {
         }
     }
 
-    fun isRuntimeReady(): Boolean = installedVersion() == VERSION && installedFlavor() == RUNTIME_FLAVOR
+    fun isRuntimeReady(): Boolean = installedVersion() == VERSION && installedFlavor() == expectedFlavor()
 
     /**
      * Attach to an already running process (used by the LSPosed startup hook while the
@@ -694,7 +791,7 @@ class FridaManager private constructor(private val context: Context) {
         requirePackage(pkg)
         require(pid > 0) { "pid is required" }
         require(pkg != appContext.packageName) { "Cannot instrument Dex MCP itself" }
-        ensureArm64()
+        ensureSupportedHost()
         ensureInstalled(false)
         prepareSelinux()
         val script = RootRunner.run("toybox cat '$AGENTS_DIR/$pkg.js' 2>/dev/null", 30_000).stdout
@@ -715,6 +812,7 @@ class FridaManager private constructor(private val context: Context) {
             pid = pid,
             mode = "attach",
             runtime = "qjs",
+            realm = resolveRealm(pkg, "auto"),
             processName = "",
             scriptName = scriptName,
             dir = dir,
@@ -749,6 +847,7 @@ class FridaManager private constructor(private val context: Context) {
             "package" to pkg,
             "pid" to pid,
             "ready" to ready,
+            "realm" to session.realm,
             "running" to state.agentAlive,
             "log" to "$dir/output.log",
             "output" to output.take(8_000)
@@ -769,7 +868,7 @@ class FridaManager private constructor(private val context: Context) {
             size = lines.getOrNull(0)?.trim()?.toLongOrNull() ?: 0L
             val version = lines.getOrNull(1)?.trim()?.takeIf { it.matches(Regex("\\d+(\\.\\d+){1,3}")) }
             val flavor = lines.getOrNull(2)?.trim()
-            installed = if (version == VERSION && flavor == RUNTIME_FLAVOR) version else null
+            installed = if (version == VERSION && flavor == expectedFlavor()) version else null
             selinux = currentSelinuxMode()
         }
         val items = sessionItems()
@@ -784,6 +883,8 @@ class FridaManager private constructor(private val context: Context) {
             "agent_scripts" to runCatching { agentScriptCount() }.getOrDefault(0),
             "sessions" to items.size,
             "running_sessions" to items.count { it.optBoolean("running") },
+            "device_abi" to hostAbi(),
+            "injector_abi" to hostAbi(),
             "selinux" to selinux,
             "selinux_mode" to ServerConfig.fridaSelinuxMode(appContext),
             "selinux_applied" to (selinuxPrepared?.optBoolean("applied") ?: false),
@@ -843,6 +944,7 @@ class FridaManager private constructor(private val context: Context) {
             "agent_pid" to state.agentPid,
             "mode" to session.mode,
             "runtime" to session.runtime,
+            "realm" to session.realm,
             "process" to session.processName,
             "script" to "${session.dir}/${session.scriptName}",
             "log" to "${session.dir}/output.log",
@@ -868,6 +970,7 @@ class FridaManager private constructor(private val context: Context) {
             "agent_pid" to state.agentPid,
             "mode" to session.mode,
             "runtime" to session.runtime,
+            "realm" to session.realm,
             "process" to session.processName,
             "script" to "${session.dir}/${session.scriptName}",
             "log" to "${session.dir}/output.log",
@@ -900,9 +1003,9 @@ class FridaManager private constructor(private val context: Context) {
             appendLine("mkdir -p \"\$TMPDIR\" 2>/dev/null")
             appendLine("cd '${session.dir}' || exit 3")
             appendLine("exec >> output.log 2>&1")
-            appendLine("echo \"=== dexmcp ${session.mode} $target \$(date '+%F %T') ===\"")
+            appendLine("echo \"=== dexmcp ${session.mode} $target realm=${session.realm} \$(date '+%F %T') ===\"")
             appendLine("echo \$\$ > agent.pid")
-            appendLine("exec '$BINARY' $target -s '${session.scriptName}' -R '${session.runtime}'")
+            appendLine("exec '$BINARY' $target -r '${session.realm}' -s '${session.scriptName}' -R '${session.runtime}'")
         }
         writeFile("${session.dir}/run.sh", script)
         sh("chmod 755 '${session.dir}/run.sh'")
@@ -1017,6 +1120,7 @@ class FridaManager private constructor(private val context: Context) {
                     pid = item.optInt("pid"),
                     mode = item.optString("mode", "attach"),
                     runtime = item.optString("runtime", "qjs"),
+                    realm = item.optString("realm", "native"),
                     processName = item.optString("process"),
                     scriptName = item.optString("script", "hook.js"),
                     dir = item.optString("dir"),
@@ -1040,6 +1144,7 @@ class FridaManager private constructor(private val context: Context) {
                         .put("pid", session.pid)
                         .put("mode", session.mode)
                         .put("runtime", session.runtime)
+                        .put("realm", session.realm)
                         .put("process", session.processName)
                         .put("script", session.scriptName)
                         .put("dir", session.dir)
@@ -1135,8 +1240,8 @@ class FridaManager private constructor(private val context: Context) {
 
     private fun ensureInstalled(force: Boolean) {
         requireRoot()
-        ensureArm64()
-        if (!force && installedVersion() == VERSION && installedFlavor() == RUNTIME_FLAVOR) return
+        ensureSupportedHost()
+        if (!force && installedVersion() == VERSION && installedFlavor() == expectedFlavor()) return
         install()
     }
 
@@ -1157,23 +1262,22 @@ class FridaManager private constructor(private val context: Context) {
             30_000
         )
         check(prepared.exitCode == 0) { "Cannot create $BASE_DIR: ${prepared.stderr}" }
+        val assetName = injectorAsset()
         val asset = try {
-            appContext.assets.open(ASSET)
+            appContext.assets.open(assetName)
         } catch (t: Throwable) {
-            error("The APK does not contain $ASSET: ${t.message ?: t.javaClass.simpleName}")
+            error("The APK does not contain $assetName: ${t.message ?: t.javaClass.simpleName}")
         }
         val temp = "$BINARY.tmp"
         RootRunner.run("rm -f '$temp'", 10_000)
-        AppLog.info("Frida: 正在写入 frida-inject（$VERSION，约 85 MB）")
-        var expected = 0L
-        val written = RootRunner.stream("cat > '$temp'", 300_000) { output ->
-            asset.use { input ->
+        AppLog.info("Frida: 正在解压 frida-inject（$VERSION，${hostAbi()}）")
+        val written = RootRunner.stream("cat > '$temp'", 600_000) { output ->
+            org.tukaani.xz.XZInputStream(asset).use { input ->
                 val buffer = ByteArray(256 * 1024)
                 while (true) {
                     val read = input.read(buffer)
                     if (read <= 0) break
                     output.write(buffer, 0, read)
-                    expected += read
                 }
             }
         }
@@ -1181,10 +1285,10 @@ class FridaManager private constructor(private val context: Context) {
             RootRunner.run("rm -f '$temp'", 10_000)
             error("Cannot extract frida-inject: ${written.stderr.ifBlank { "exit ${written.exitCode}" }}")
         }
-        val extracted = fileSize(temp)
-        if (extracted != expected) {
+        val extracted = fileSize(temp) ?: 0
+        if (extracted < 1_000_000) {
             RootRunner.run("rm -f '$temp'", 10_000)
-            error("frida-inject extraction is incomplete: expected $expected bytes, wrote ${extracted ?: -1}")
+            error("frida-inject extraction is incomplete: wrote $extracted bytes")
         }
         val checked = RootRunner.run(
             "chmod 755 '$temp' && '$temp' --version && mv -f '$temp' '$BINARY'",
@@ -1195,15 +1299,11 @@ class FridaManager private constructor(private val context: Context) {
             AppLog.error("Frida: 写入校验失败")
             error("frida-inject is not runnable: ${(checked.text + " " + checked.stderr).trim()}")
         }
-        AppLog.info("Frida: 安装完成，$expected 字节")
-        RootRunner.run("printf '%s' '$RUNTIME_FLAVOR' > '$BASE_DIR/flavor'", 15_000)
+        AppLog.info("Frida: 安装完成，$extracted 字节（${injectorSuffix()}）")
+        RootRunner.run("printf '%s' '${expectedFlavor()}' > '$BASE_DIR/flavor'", 15_000)
     }
 
-    private fun ensureArm64() {
-        check(Build.SUPPORTED_ABIS.contains("arm64-v8a")) {
-            "The bundled frida-inject only supports arm64-v8a devices: ${Build.SUPPORTED_ABIS.joinToString()}"
-        }
-    }
+    private fun injectorSuffix(): String = if (hostAbi() == "x86_64") "x86_64" else "arm64"
 
     private fun requireRoot() {
         check(RootRunner.isAvailable()) { "Root shell is unavailable; grant superuser access to Dex MCP first" }

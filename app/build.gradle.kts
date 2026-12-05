@@ -31,8 +31,8 @@ android {
         applicationId = "dev.dexmcp"
         minSdk = 28
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.4.13"
+        versionCode = 22
+        versionName = "0.4.14"
     }
 
     signingConfigs {
@@ -56,6 +56,11 @@ android {
     buildFeatures {
         buildConfig = true
         compose = true
+    }
+
+    androidResources {
+        // Both frida-inject builds are already xz-compressed; don't deflate them again.
+        noCompress += "xz"
     }
 
     compileOptions {
@@ -84,6 +89,7 @@ dependencies {
     implementation("top.yukonga.miuix.kmp:miuix-icons:0.8.8")
 
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+    implementation("org.tukaani:xz:1.10")
     testImplementation("junit:junit:4.13.2")
     implementation("com.github.topjohnwu.libsu:core:6.0.0")
 

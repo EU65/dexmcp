@@ -156,7 +156,7 @@ class ToolRouter(private val context: Context) {
                 "limit" to integerSchema("Maximum hits, 1-300")
             ), listOf("workspace_id", "target")),
             tool("android_frida_status", "Check root, the bundled frida-inject version and active dynamic-analysis sessions.", emptyMap()),
-            tool("android_frida_prepare", "Extract the bundled arm64 frida-inject into /data/adb/dexmcp, verify it runs, and apply Frida's SELinux rules (KernelSU ksud by default, no policy reload). Root is required.", mapOf(
+            tool("android_frida_prepare", "Extract the bundled frida-inject for the host ABI (arm64-v8a or x86_64) into /data/adb/dexmcp, verify it runs, and apply Frida's SELinux rules (KernelSU ksud by default, no policy reload). Root is required.", mapOf(
                 "force" to booleanSchema("Reinstall even when the installed version already matches"),
                 "selinux_mode" to enumSchema("ksu", "compat")
             )),
@@ -167,6 +167,7 @@ class ToolRouter(private val context: Context) {
                 "name" to stringSchema("Script filename inside the session; default hook.js"),
                 "mode" to enumSchema("attach", "spawn"),
                 "runtime" to enumSchema("qjs", "v8"),
+                "realm" to enumSchema("auto", "native", "emulated"),
                 "restart" to booleanSchema("Force-stop and relaunch the app first; defaults to false for system/priv-app packages, true otherwise"),
                 "wait_ms" to integerSchema("Milliseconds to wait for load and first output, 300-30000")
             ), listOf("package", "script")),
