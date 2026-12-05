@@ -4,6 +4,8 @@
 
 WSA 这类 x86_64 宿主上，APK 本身可能通过 arm64 转译运行，但注入器必须选 x86_64；目标应用是转译的 arm64 代码时用 `realm=emulated`，原生 x86_64 代码用 `realm=native`。`android_frida_run` 默认 `realm=auto`，按目标应用的原生库 ABI 和宿主 ABI 自动判断，返回值里会带实际使用的 realm。
 
+emulated realm 下 frida 会把内置的 arm64 agent 解压到 `/data/local/tmp`，再由目标进程通过 native bridge `dlopen`，所以这个临时目录不能被重定向到 root-only 的 `/data/adb`，否则会报 `Process is not using emulation`。helper dex 仍然放在 `/data/adb/dexmcp`。
+
 ## 手动会话
 
 1. 在 App 打开「允许 MCP 调用 Frida」，确认运行时已就绪。

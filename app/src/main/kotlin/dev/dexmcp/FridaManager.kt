@@ -27,7 +27,7 @@ class FridaManager private constructor(private val context: Context) {
          * anti-detection). The flavor marker makes an existing stock 17.26.2 install
          * look outdated, so it gets replaced on first use after an app update.
          */
-        const val RUNTIME_FLAVOR = "florida-3"
+        const val RUNTIME_FLAVOR = "florida-4"
         const val BASE_DIR = "/data/adb/dexmcp"
         const val AGENTS_DIR = "$BASE_DIR/agents"
         const val BINARY = "$BASE_DIR/frida-inject"

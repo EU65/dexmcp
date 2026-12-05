@@ -16,12 +16,15 @@ Patched:
   * "FridaScriptEngine", "GLib-GIO", "GDBusProxy", "GumScript" inside the embedded
     agents are reversed in place (Florida does the same with sed in its build)
   * "/data/local/tmp/frida-helper-"   -> "/data/adb/dexmcp/helper-" (root-only dir)
-  * "/data/local/tmp" (temp dir used for the control pipe when running as root)
-                                      -> "/data/adb"
   * "/sys/fs/selinux/load"            -> "/data/adb/dexmcp/ld" (the App points this at
                                          /dev/null and applies the rules through KernelSU,
                                          so frida-inject never reloads the SELinux policy;
                                          compat mode points it back at the real node)
+
+The temporary directory itself stays at /data/local/tmp: frida extracts the embedded
+arm64 agent there and the *target* process loads it through the native bridge, so it
+must remain readable by the app's UID (/data/adb is root-only and breaks emulated
+injection with "Process is not using emulation").
 
 Usage:
   python tools/patch-frida.py app/src/main/assets/frida/frida-inject
@@ -276,7 +279,6 @@ def main():
     apply(replace_nul_terminated, b"gmain", gmain, "gmain")
     apply(replace_nul_terminated, b"gdbus", gdbus, "gdbus")
     apply(replace_equal, HELPER_PATH, NEW_HELPER_PATH, "helper path")
-    apply(replace_nul_terminated, TMP_PATH, NEW_TMP_PATH, "temp path")
     apply(replace_nul_terminated, SELINUX_LOAD, NEW_SELINUX_LOAD, "selinux policy load")
     apply(replace_nul_terminated, SELINUX_POLICY, NEW_SELINUX_POLICY, "selinux policy read")
 

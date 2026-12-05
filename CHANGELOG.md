@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.4.15
+
+- 修复 WSA / NDK 转译环境的 emulated realm：注入器的临时目录不再重定向到 `/data/adb`（root-only），arm64 agent 仍解压到 `/data/local/tmp`，目标进程才能通过 native bridge 加载它；helper dex 仍放在 `/data/adb/dexmcp`。此前 emulated 模式会报 `Process is not using emulation`。
+- 两份内置注入器按上述规则重新生成，运行时 flavor 提到 `florida-4`。
+
 ## 0.4.14
 
 - 注入器按宿主机 ABI 选择：APK 同时带 arm64-v8a 和 x86_64 两份 frida-inject（xz 压缩），安装运行时按 `Build.SUPPORTED_ABIS` 解压对应的一份；WSA 这类 x86_64 宿主不再误用 arm64 二进制。
