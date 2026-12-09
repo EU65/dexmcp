@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.FileNotFoundException
 import java.net.InetAddress
+import java.net.URI
 
 /**
  * MCP endpoint. Speaks both protocol eras:
@@ -85,7 +86,11 @@ class McpHttpServer(
                         "tools/list" -> toolsList()
                         "tools/call" -> {
                             val params = request.optJSONObject("params") ?: JSONObject()
-                            router.call(params.optString("name"), params.optJSONObject("arguments") ?: JSONObject())
+                            router.call(
+                                params.optString("name"),
+                                params.optJSONObject("arguments") ?: JSONObject(),
+                                downloadOrigin(session)
+                            )
                         }
                         else -> {
                             AppLog.warn("MCP: 未知方法 $method（协议 ${version ?: "未标注"}）")
@@ -98,6 +103,22 @@ class McpHttpServer(
         } catch (t: Throwable) {
             jsonRpcError(null, -32603, t.message ?: t.javaClass.simpleName)
         }
+    }
+
+    private fun downloadOrigin(session: IHTTPSession): URI {
+        val scheme = if (session.headers["x-forwarded-proto"]?.equals("https", ignoreCase = true) == true) {
+            "https"
+        } else {
+            "http"
+        }
+        val authority = session.headers["host"].orEmpty()
+        val origin = runCatching { URI("$scheme://$authority") }.getOrNull()
+        if (origin != null && origin.host != null && origin.rawUserInfo == null &&
+            origin.rawPath.isEmpty() && origin.rawQuery == null && origin.rawFragment == null &&
+            (origin.port == -1 || origin.port in 1..65535)) {
+            return origin
+        }
+        return URI("http://127.0.0.1:$listeningPort")
     }
 
     private fun serveExport(session: IHTTPSession): Response {
@@ -214,6 +235,8 @@ class McpHttpServer(
         private const val META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
         private const val INSTRUCTIONS =
             "On-device Android system, APK/DEX analysis and Frida dynamic analysis server. " +
-                "Open a workspace before DEX analysis; call android_frida_run for a dynamic session."
+                "Open a workspace before DEX analysis; call android_frida_run for a dynamic session. " +
+                "For file exports, GET download_url with Authorization: Bearer <download_token>. " +
+                "Set download_token_ttl_seconds in the export request to choose its lifetime."
     }
 }

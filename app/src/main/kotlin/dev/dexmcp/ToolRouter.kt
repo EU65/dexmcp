@@ -7,6 +7,7 @@ import android.os.Build
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 import java.nio.charset.Charset
 
 class ToolRouter(private val context: Context) {
@@ -24,7 +25,10 @@ class ToolRouter(private val context: Context) {
 
     fun toolDefinitions(): JSONArray = jsonArray(
         listOf(
-            tool("android_system_export_file", "Prepare a stable copy of a phone file for downloading to the agent workspace. Returns download_path, a local download_token, size and SHA-256. Stream the binary via HTTP or use the legacy chunk tool.", mapOf("path" to stringSchema("Absolute source file path")), listOf("path")),
+            tool("android_system_export_file", "Prepare a stable copy of a phone file. GET download_url with Authorization: Bearer <download_token>. Returns the download port, token expiry, size and SHA-256.", mapOf(
+                "path" to stringSchema("Absolute source file path"),
+                FileExports.DOWNLOAD_TOKEN_TTL to downloadTokenTtlSchema()
+            ), listOf("path")),
             tool("android_system_read_export", "Download one Base64 chunk of a prepared export; decode and write bytes in the agent workspace, repeat until eof.", mapOf("export_id" to stringSchema("Export ID"), "offset" to integerSchema("Byte offset"), "max_bytes" to integerSchema("Chunk bytes, capped at 65536")), listOf("export_id")),
             tool("android_system_delete_export", "Remove a temporary downloaded file copy from App cache.", mapOf("export_id" to stringSchema("Export ID")), listOf("export_id")),
             tool("android_system_get_summary", "Get Android build, ABI and root availability.", emptyMap()),
@@ -133,10 +137,11 @@ class ToolRouter(private val context: Context) {
                 "cursor" to stringSchema("Cursor"),
                 "limit" to integerSchema("Page size, 1-200")
             ), listOf("workspace_id", "query")),
-            tool("android_analysis_export_entry", "Prepare one APK/ZIP entry for binary HTTP download without launching the app. Returns download_path, local download_token, size and SHA-256.", mapOf(
+            tool("android_analysis_export_entry", "Prepare one APK/ZIP entry without launching the app. GET download_url with Authorization: Bearer <download_token>. Returns the download port, token expiry, size and SHA-256.", mapOf(
                 "workspace_id" to stringSchema("Open analysis workspace ID"),
                 "artifact_id" to stringSchema("Source artifact ID; defaults to the first artifact"),
-                "path" to stringSchema("Exact ZIP entry path")
+                "path" to stringSchema("Exact ZIP entry path"),
+                FileExports.DOWNLOAD_TOKEN_TTL to downloadTokenTtlSchema()
             ), listOf("workspace_id", "path")),
             tool("android_analysis_read", "Read decoded manifest, ZIP text, class Smali, or method Smali with character pagination. Use ids for batch method/class reads.", mapOf(
                 "workspace_id" to stringSchema("Workspace ID"),
@@ -219,7 +224,7 @@ class ToolRouter(private val context: Context) {
         )
     )
 
-    fun call(name: String, args: JSONObject): JSONObject {
+    fun call(name: String, args: JSONObject, downloadOrigin: URI): JSONObject {
         if (name.startsWith("android_frida_") && !ServerConfig.fridaEnabled(context)) {
             return toolResult(
                 jsonObject(
@@ -231,7 +236,7 @@ class ToolRouter(private val context: Context) {
         }
         return try {
             val data = when (name) {
-                "android_system_export_file" -> exports.prepare(args)
+                "android_system_export_file" -> withDownloadAddress(exports.prepare(args), downloadOrigin)
                 "android_system_read_export" -> exports.read(args)
                 "android_system_delete_export" -> exports.delete(args)
                 "android_system_get_summary" -> systemSummary()
@@ -259,7 +264,7 @@ class ToolRouter(private val context: Context) {
                     val id = args.optString("artifact_id")
                     val artifact = if (id.isBlank()) workspace.artifacts.first() else
                         workspace.artifacts.firstOrNull { it.id == id } ?: error("Artifact not found: $id")
-                    exports.prepareEntry(artifact, args.getString("path"))
+                    withDownloadAddress(exports.prepareEntry(artifact, args), downloadOrigin)
                 }
                 "android_analysis_read" -> analyzer.read(workspaces.get(args.getString("workspace_id")), args)
                 "android_analysis_xref_dex" -> analyzer.xref(workspaces.get(args.getString("workspace_id")), args)
@@ -307,6 +312,18 @@ class ToolRouter(private val context: Context) {
             toolResult(errorObject(t), true)
         }
     }
+
+    private fun withDownloadAddress(data: JSONObject, origin: URI): JSONObject {
+        val port = origin.port.takeIf { it != -1 } ?: if (origin.scheme == "https") 443 else 80
+        return data.put("download_url", origin.resolve(data.getString("download_path")).toASCIIString())
+            .put("download_port", port)
+    }
+
+    private fun downloadTokenTtlSchema(): JSONObject =
+        integerSchema("Lifetime of the file download token in seconds")
+            .put("minimum", 1)
+            .put("maximum", Int.MAX_VALUE)
+            .put("default", FileExports.DEFAULT_DOWNLOAD_TOKEN_TTL)
 
     /**
      * Classify failures so the agent can tell an App-side allowlist denial (no syscall was made)

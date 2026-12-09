@@ -14,18 +14,21 @@ class FileExports(context: Context, private val root: RootAccess) {
     private val directory = File(context.cacheDir, "file-exports")
 
     fun prepare(args: JSONObject): JSONObject {
+        val ttl = downloadTokenTtl(args)
         val source = root.validateSource(args.getString("path"))
-        return prepare(source.path, source.name) { copy -> root.copyForAnalysis(source.path, copy) }
+        return prepare(source.path, source.name, ttl) { copy -> root.copyForAnalysis(source.path, copy) }
     }
 
-    fun prepareEntry(artifact: Artifact, entryPath: String): JSONObject {
+    fun prepareEntry(artifact: Artifact, args: JSONObject): JSONObject {
+        val ttl = downloadTokenTtl(args)
+        val entryPath = args.getString("path")
         // A workspace may also have been created through the app's file picker.
         // Only those explicitly imported files can omit the system path check.
         val source = artifact.sourcePath
         if (!artifact.imported) root.validateSource(source)
         val name = entryPath.substringAfterLast('/')
         require(name.isNotEmpty()) { "ZIP entry must be a file" }
-        return prepare(source, name, entryPath, artifact.imported) { copy ->
+        return prepare(source, name, ttl, entryPath, artifact.imported) { copy ->
             ZipFile(artifact.localFile).use { zip ->
                 val entry = zip.getEntry(entryPath)?.takeIf { !it.isDirectory && it.name == entryPath }
                     ?: error("ZIP entry not found: $entryPath")
@@ -47,7 +50,17 @@ class FileExports(context: Context, private val root: RootAccess) {
         }
     }
 
-    private fun prepare(source: String, filename: String, entry: String? = null, imported: Boolean = false, write: (File) -> Unit): JSONObject {
+    private fun downloadTokenTtl(args: JSONObject): Int {
+        if (!args.has(DOWNLOAD_TOKEN_TTL)) return DEFAULT_DOWNLOAD_TOKEN_TTL
+        val ttl = args.optString(DOWNLOAD_TOKEN_TTL).toIntOrNull()
+        require(ttl != null && ttl > 0) { "$DOWNLOAD_TOKEN_TTL must be a positive integer" }
+        return ttl
+    }
+
+    private fun prepare(
+        source: String, filename: String, ttl: Int, entry: String? = null, imported: Boolean = false,
+        write: (File) -> Unit
+    ): JSONObject {
         directory.mkdirs()
         val id = UUID.randomUUID().toString()
         val copy = File(directory, "$id.bin")
@@ -68,7 +81,8 @@ class FileExports(context: Context, private val root: RootAccess) {
                 "sha256" to digest.digest().joinToString("") { "%02x".format(it) },
                 "chunk_size" to 65536, "zip_entry" to entry, "imported" to imported,
                 "download_path" to "/exports/$id", "download_token" to UUID.randomUUID().toString(),
-                "download_token_expires_at_ms" to System.currentTimeMillis() + 30 * 60 * 1000L)
+                DOWNLOAD_TOKEN_TTL to ttl,
+                "download_token_expires_at_ms" to System.currentTimeMillis() + ttl * 1000L)
             metadataFile.writeText(metadata.toString())
             return metadata.apply { remove("imported") }
         } catch (t: Throwable) {
@@ -91,8 +105,10 @@ class FileExports(context: Context, private val root: RootAccess) {
 
     fun download(id: String, authorization: String?, sameDevice: Boolean, serverAuthorized: Boolean): Download? {
         val meta = try { metadata(id) } catch (_: IllegalArgumentException) { return null }
-        val localToken = meta.optString("download_token")
-        if (!serverAuthorized && !(sameDevice && localToken.isNotEmpty() && authorization == "Bearer $localToken" &&
+        val downloadToken = meta.optString("download_token")
+        // Tokens issued by older versions are valid on loopback only.
+        if (!serverAuthorized && !((sameDevice || meta.has(DOWNLOAD_TOKEN_TTL)) &&
+            downloadToken.isNotEmpty() && authorization == "Bearer $downloadToken" &&
             System.currentTimeMillis() < meta.optLong("download_token_expires_at_ms"))) return null
         checkSource(meta)
         val file = File(directory, "$id.bin")
@@ -134,7 +150,9 @@ class FileExports(context: Context, private val root: RootAccess) {
         return jsonObject("export_id" to id, "deleted" to true)
     }
 
-    private companion object {
-        const val MAX_ENTRY_BYTES = 2L * 1024 * 1024 * 1024
+    companion object {
+        internal const val DOWNLOAD_TOKEN_TTL = "download_token_ttl_seconds"
+        internal const val DEFAULT_DOWNLOAD_TOKEN_TTL = 1800
+        private const val MAX_ENTRY_BYTES = 2L * 1024 * 1024 * 1024
     }
 }
